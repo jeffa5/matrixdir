@@ -1,7 +1,4 @@
-[package]
-name = "matrixdir"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-notify = "8.0.0"
+[workspace]
+members = [
+  "crates/matrixdir"
+]

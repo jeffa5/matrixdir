@@ -6,6 +6,8 @@ mod read_write;
 mod watcher;
 
 pub use matrixdir::MatrixDir;
+pub type MatrixDirReader = matrixdir::MatrixDir<read_write::Read>;
+pub type MatrixDirWriter = matrixdir::MatrixDir<read_write::Write>;
 pub use matrixfile::FileMessageIterator;
 pub use matrixfile::MatrixFile;
 pub use matrixroomdir::MatrixRoomDir;

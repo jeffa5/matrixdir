@@ -1,4 +1,5 @@
 [workspace]
 members = [
-  "crates/matrixdir"
+  "crates/matrixdir",
+  "crates/mdsync-matrix",
 ]

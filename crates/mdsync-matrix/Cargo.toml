@@ -1,0 +1,15 @@
+[package]
+name = "mdsync-matrix"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "*"
+tokio = { version = "*", features = ["macros", "rt-multi-thread"] }
+clap = { version = "4.0.15", features = ["derive"] }
+futures-util = "*"
+tracing-subscriber = "*"
+url = "*"
+serde_json = "*"
+matrix-sdk = "*"
+matrixdir = { path = "../matrixdir" }

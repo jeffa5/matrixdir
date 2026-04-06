@@ -70,7 +70,6 @@ impl MatrixDir<crate::read_write::Read> {
         Ok(())
     }
 
-
     pub fn new_reader(path: PathBuf) -> std::io::Result<Self> {
         if !path.exists() {
             std::fs::create_dir(&path)?;

@@ -1,5 +1,6 @@
 use crate::matrixfile::MatrixFile;
 use crate::read_write::ReaderWriter;
+use crate::roomname;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::ops::Bound;
@@ -26,16 +27,15 @@ impl MatrixRoomDir<crate::read_write::Write> {
     pub fn reload_files(&mut self) -> std::io::Result<()> {
         for entry in self.path.read_dir()? {
             let entry = entry?;
-            if entry.path().is_file() {
-                let file_name = entry
-                    .path()
-                    .file_stem()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                let filename_timestamp: u128 = file_name.parse().unwrap();
-                let matrix_file = MatrixFile::new_writer(entry.path())?;
-                self.files.insert(filename_timestamp, matrix_file);
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if let Some(ts_str) = name.strip_suffix("-events.jsonl") {
+                    if let Ok(ts) = ts_str.parse::<u128>() {
+                        let matrix_file = MatrixFile::new_writer(path)?;
+                        self.files.insert(ts, matrix_file);
+                    }
+                }
             }
         }
         Ok(())
@@ -46,7 +46,7 @@ impl MatrixRoomDir<crate::read_write::Write> {
         let file = if let Some(file_timestamp) = file_timestamp {
             self.files.get_mut(&file_timestamp).unwrap()
         } else {
-            let path = self.path.join(format!("{timestamp}.jsonl"));
+            let path = self.path.join(format!("{timestamp}-events.jsonl"));
             let mf = MatrixFile::new_writer(path)?;
             self.files.insert(timestamp, mf);
             self.files.get_mut(&timestamp).unwrap()
@@ -79,21 +79,21 @@ impl MatrixRoomDir<crate::read_write::Read> {
     }
 
     pub fn add_file(&mut self, path: PathBuf) -> std::io::Result<()> {
-        let file_name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let filename_timestamp: u128 = file_name.parse().unwrap();
-        let matrix_file = MatrixFile::new_reader(path)?;
-        self.files.insert(filename_timestamp, matrix_file);
+        let name = path.file_name().unwrap().to_string_lossy();
+        if let Some(ts_str) = name.strip_suffix("-events.jsonl") {
+            if let Ok(ts) = ts_str.parse::<u128>() {
+                let matrix_file = MatrixFile::new_reader(path)?;
+                self.files.insert(ts, matrix_file);
+            }
+        }
         Ok(())
     }
 }
 
 impl<RW: ReaderWriter> MatrixRoomDir<RW> {
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+        let encoded = self.path.file_name().unwrap().to_string_lossy();
+        roomname::decode(&encoded)
     }
 
     pub fn messages(&self, follow: bool) -> RoomMessageIterator {

@@ -1,6 +1,7 @@
 use crate::lockfile::LockFile;
 use crate::matrixroomdir::MatrixRoomDir;
 use crate::read_write::ReaderWriter;
+use crate::roomname;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -47,10 +48,11 @@ impl MatrixDir<crate::read_write::Write> {
         timestamp: u128,
     ) -> std::io::Result<()> {
         // TODO: extract room from event and use that for rooms lookup
+        let encoded = roomname::encode(&room_name);
         let room = self
             .rooms
-            .entry(room_name.clone())
-            .or_insert_with(|| MatrixRoomDir::new_writer(self.path.join(room_name)).unwrap());
+            .entry(room_name)
+            .or_insert_with(|| MatrixRoomDir::new_writer(self.path.join(&encoded)).unwrap());
         room.write_event(event, timestamp)
     }
 }
@@ -67,6 +69,7 @@ impl MatrixDir<crate::read_write::Read> {
         }
         Ok(())
     }
+
 
     pub fn new_reader(path: PathBuf) -> std::io::Result<Self> {
         if !path.exists() {

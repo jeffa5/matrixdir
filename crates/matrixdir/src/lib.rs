@@ -3,6 +3,7 @@ mod matrixdir;
 mod matrixfile;
 mod matrixroomdir;
 mod read_write;
+pub mod roomname;
 mod watcher;
 
 pub use matrixdir::MatrixDir;

@@ -11,5 +11,5 @@ futures-util = "*"
 tracing-subscriber = "*"
 url = "*"
 serde_json = "*"
-matrix-sdk = "*"
+matrix-sdk = "0.14"
 matrixdir = { path = "../matrixdir" }

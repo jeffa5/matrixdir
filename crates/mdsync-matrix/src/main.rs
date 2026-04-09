@@ -1,6 +1,4 @@
-use matrix_sdk::{
-    deserialized_responses::TimelineEvent, ruma::events::AnySyncTimelineEvent, LoopCtrl,
-};
+use matrix_sdk::{ruma::{events::AnySyncTimelineEvent, serde::Raw}, Client, Room};
 use std::{io::Write, path::PathBuf};
 use tokio::sync::mpsc;
 
@@ -9,7 +7,6 @@ use clap::Parser;
 use futures_util::stream::StreamExt;
 use matrix_sdk::{
     config::SyncSettings,
-    deserialized_responses::EncryptionInfo,
     encryption::verification::{
         format_emojis, Emoji, SasState, SasVerification, Verification, VerificationRequest,
         VerificationRequestState,
@@ -17,11 +14,9 @@ use matrix_sdk::{
     ruma::{
         events::{
             key::verification::request::ToDeviceKeyVerificationRequestEvent,
-            room::message::{MessageType, OriginalSyncRoomMessageEvent, SyncRoomMessageEvent},
+            room::message::{MessageType, OriginalSyncRoomMessageEvent},
         },
-        UserId,
     },
-    Client, Room,
 };
 use url::Url;
 
@@ -43,7 +38,7 @@ async fn wait_for_confirmation(sas: SasVerification, emoji: [Emoji; 7]) {
     }
 }
 
-async fn sas_verification_handler(client: Client, sas: SasVerification) {
+async fn sas_verification_handler(_client: Client, sas: SasVerification) {
     println!(
         "Starting verification with {} {}",
         &sas.other_device().user_id(),
@@ -152,39 +147,55 @@ async fn sync(client: Client, mut matrixdir: matrixdir::MatrixDirWriter) -> matr
         },
     );
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, String, u128)>();
 
-    client.add_event_handler(|event: AnySyncTimelineEvent, room: Room| async move {
-        // let event_json = serde_json::to_string(&event).unwrap();
-        let event_json = format!("{event:?}");
-        let room_name = room.name().unwrap_or_else(|| "no room name".to_owned());
-        // let timestamp = event.timestamp();
-        let timestamp = u128::from(event.origin_server_ts().get());
-
-        // eprintln!("Writing event {response_json:?} {room_name:?} {timestamp:?}");
-        tx.send((event_json, room_name, timestamp)).unwrap();
-    });
-
-    tokio::spawn(async move {
-        while let Some((event, room, timestamp)) = rx.recv().await {
-            matrixdir.write_event(&event, room, timestamp).unwrap();
+    // Keep tx alive here so we can drop it after sync to signal the writer task.
+    // The handler gets its own clone.
+    let tx_handler = tx.clone();
+    client.add_event_handler(move |raw_event: Raw<AnySyncTimelineEvent>, room: Room| {
+        let tx = tx_handler.clone();
+        async move {
+            let event_json = raw_event.json().get().to_owned();
+            let timestamp = match raw_event.deserialize() {
+                Ok(event) => u128::from(event.origin_server_ts().get()),
+                Err(e) => {
+                    eprintln!("Failed to deserialize event for timestamp: {e}");
+                    return;
+                }
+            };
+            let room_name = match room.display_name().await {
+                Ok(name) => name.to_string(),
+                Err(e) => {
+                    eprintln!("Failed to get room display name: {e}");
+                    room.room_id().to_string()
+                }
+            };
+            if let Err(e) = tx.send((event_json, room_name, timestamp)) {
+                eprintln!("Failed to queue event: {e}");
+            }
         }
     });
 
-    // client.sync_with_callback(SyncSettings::new(), |response| async move {
-    //     eprintln!("got sync response {response:?}");
-    //
-    //     // for (room_id, room) in response.rooms.join {
-    //     //     for event in room.timeline.events {
-    //     //         channel.send(event).await.unwrap();
-    //     //     }
-    //     // }
-    //
-    //     LoopCtrl::Continue
-    // }).await?;
+    let writer_task = tokio::spawn(async move {
+        while let Some((event, room, timestamp)) = rx.recv().await {
+            if let Err(e) = matrixdir.write_event(&event, room, timestamp) {
+                eprintln!("Failed to write event: {e}");
+            }
+        }
+    });
 
     eprintln!("starting sync");
-    client.sync(SyncSettings::new()).await?;
+    tokio::select! {
+        result = client.sync(SyncSettings::new()) => { result?; }
+        _ = tokio::signal::ctrl_c() => { eprintln!("\nShutting down..."); }
+    }
+
+    // Drop our sender handle, then drop the client (which owns the event handler closure
+    // holding tx_handler). Once all senders are gone, rx.recv() returns None and the
+    // writer task drains and exits cleanly.
+    drop(tx);
+    drop(client);
+    writer_task.await.unwrap();
 
     Ok(())
 }
@@ -223,11 +234,10 @@ async fn login(cli: &Cli) -> Result<Client> {
         .read_line(&mut password)
         .expect("error: unable to read password");
     let password = password.trim();
-    println!("Got password {password:?}");
 
     client
         .matrix_auth()
-        .login_username(&cli.user_name, &password)
+        .login_username(&cli.user_name, password)
         .initial_device_display_name(&cli.initial_device_name)
         .await?;
 

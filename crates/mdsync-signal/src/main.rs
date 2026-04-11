@@ -364,6 +364,14 @@ async fn export_history(
 ) -> Result<()> {
     eprintln!("Exporting Signal history...");
 
+    // Millisecond timestamp for this sync run — used to name the state file.
+    let sync_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+
+    let own_uuid = manager.registration_data().service_ids.aci.to_string();
+
     // Pre-load every event_id already on disk across all rooms so we can
     // skip duplicates even when room names shift between runs.
     let mut seen: HashSet<String> = HashSet::new();
@@ -380,6 +388,7 @@ async fn export_history(
     eprintln!("{} events already on disk, skipping duplicates.", seen.len());
 
     let mut total_new = 0usize;
+    let mut total_state = 0usize;
 
     // 1:1 conversations: contact.uuid is the ACI, convert to ServiceId for Thread
     let contacts: Vec<_> = manager.store().contacts().await?.collect();
@@ -391,6 +400,40 @@ async fn export_history(
                 continue;
             }
         };
+        let contact_uuid = contact.uuid.to_string();
+        let room = contact_uuid.clone();
+
+        // m.room.member for the contact
+        let member_event = json!({
+            "type": "m.room.member",
+            "sender": format!("@{}:signal", contact_uuid),
+            "state_key": format!("@{}:signal", contact_uuid),
+            "origin_server_ts": sync_ts,
+            "event_id": format!("$member:{}", contact_uuid),
+            "content": {
+                "membership": "join",
+                "displayname": contact.name,
+            }
+        });
+        match matrixdir.write_state_event(&(member_event.to_string() + "\n"), room.clone(), sync_ts) {
+            Ok(()) => total_state += 1,
+            Err(e) => eprintln!("State write error: {e}"),
+        }
+
+        // m.room.member for ourselves in this 1:1 room
+        let self_event = json!({
+            "type": "m.room.member",
+            "sender": format!("@{}:signal", own_uuid),
+            "state_key": format!("@{}:signal", own_uuid),
+            "origin_server_ts": sync_ts,
+            "event_id": format!("$member:self:{}", contact_uuid),
+            "content": { "membership": "join" }
+        });
+        match matrixdir.write_state_event(&(self_event.to_string() + "\n"), room.clone(), sync_ts) {
+            Ok(()) => total_state += 1,
+            Err(e) => eprintln!("State write error: {e}"),
+        }
+
         let service_id: ServiceId = Aci::from_uuid_bytes(contact.uuid.into_bytes()).into();
         let thread = Thread::Contact(service_id);
         total_new += write_thread(manager, &thread, matrixdir, &mut seen).await;
@@ -399,18 +442,51 @@ async fn export_history(
     // Group conversations
     let groups: Vec<_> = manager.store().groups().await?.collect();
     for result in groups {
-        let (master_key, _group) = match result {
+        let (master_key, group) = match result {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("Skipping group: {e}");
                 continue;
             }
         };
+        let room = hex::encode(master_key);
+
+        // m.room.name
+        let name_event = json!({
+            "type": "m.room.name",
+            "sender": format!("@{}:signal", own_uuid),
+            "state_key": "",
+            "origin_server_ts": sync_ts,
+            "event_id": format!("$name:{}", room),
+            "content": { "name": group.title }
+        });
+        match matrixdir.write_state_event(&(name_event.to_string() + "\n"), room.clone(), sync_ts) {
+            Ok(()) => total_state += 1,
+            Err(e) => eprintln!("State write error: {e}"),
+        }
+
+        // m.room.member for each group member
+        for member in &group.members {
+            let member_uuid = member.aci.service_id_string();
+            let member_event = json!({
+                "type": "m.room.member",
+                "sender": format!("@{}:signal", member_uuid),
+                "state_key": format!("@{}:signal", member_uuid),
+                "origin_server_ts": sync_ts,
+                "event_id": format!("$member:{}:{}", room, member_uuid),
+                "content": { "membership": "join" }
+            });
+            match matrixdir.write_state_event(&(member_event.to_string() + "\n"), room.clone(), sync_ts) {
+                Ok(()) => total_state += 1,
+                Err(e) => eprintln!("State write error: {e}"),
+            }
+        }
+
         let thread = Thread::Group(master_key);
         total_new += write_thread(manager, &thread, matrixdir, &mut seen).await;
     }
 
-    eprintln!("History export complete: {total_new} new events imported.");
+    eprintln!("History export complete: {total_new} new events imported, {total_state} state events written.");
     Ok(())
 }
 

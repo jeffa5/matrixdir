@@ -53,6 +53,21 @@ impl MatrixRoomDir<crate::read_write::Write> {
         };
         file.write_all(event.as_bytes())
     }
+
+    /// Append a state event (m.room.member, m.room.name, …) to
+    /// `state/<timestamp>.jsonl` inside the room directory.
+    pub fn write_state_event(&mut self, event: &str, timestamp: u128) -> std::io::Result<()> {
+        let state_dir = self.path.join("state");
+        if !state_dir.exists() {
+            std::fs::create_dir(&state_dir)?;
+        }
+        let path = state_dir.join(format!("{timestamp}.jsonl"));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.write_all(event.as_bytes())
+    }
 }
 
 impl MatrixRoomDir<crate::read_write::Read> {

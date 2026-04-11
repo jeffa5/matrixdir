@@ -55,6 +55,20 @@ impl MatrixDir<crate::read_write::Write> {
             .or_insert_with(|| MatrixRoomDir::new_writer(self.path.join(&encoded)).unwrap());
         room.write_event(event, timestamp)
     }
+
+    pub fn write_state_event(
+        &mut self,
+        event: &str,
+        room_name: String,
+        timestamp: u128,
+    ) -> std::io::Result<()> {
+        let encoded = roomname::encode(&room_name);
+        let room = self
+            .rooms
+            .entry(room_name)
+            .or_insert_with(|| MatrixRoomDir::new_writer(self.path.join(&encoded)).unwrap());
+        room.write_state_event(event, timestamp)
+    }
 }
 
 impl MatrixDir<crate::read_write::Read> {

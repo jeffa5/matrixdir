@@ -103,6 +103,30 @@ impl MatrixRoomDir<crate::read_write::Read> {
         }
         Ok(())
     }
+
+    /// Return all state event lines from `state/*.jsonl`, sorted chronologically.
+    pub fn state_events(&self) -> Vec<String> {
+        let state_dir = self.path.join("state");
+        let mut paths: Vec<_> = std::fs::read_dir(&state_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .flat_map(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
 }
 
 impl<RW: ReaderWriter> MatrixRoomDir<RW> {

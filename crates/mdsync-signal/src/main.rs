@@ -1,5 +1,5 @@
-use anyhow::{Context, Result};
-use std::collections::HashSet;
+use anyhow::{Context, Result, bail};
+use std::collections::{HashMap, HashSet};
 use qrcode::QrCode;
 use image::Luma;
 use clap::{Parser, Subcommand};
@@ -51,6 +51,26 @@ enum Command {
     Sync,
     /// Connect to Signal and write incoming messages as they arrive
     Follow,
+    /// List contacts stored in the matrixdir contacts/ directory
+    Contacts,
+    /// List all rooms with stats (event count, date range, display name)
+    Rooms,
+    /// Show members and stats for one room (prefix-matched on room name)
+    Room {
+        /// Prefix of the room name (UUID or hex group key)
+        name: String,
+    },
+    /// Print messages in a room, optionally filtered by time range
+    Messages {
+        /// Prefix of the room name (UUID or hex group key)
+        room: String,
+        /// Start: Unix ms integer or YYYY-MM-DD (UTC midnight)
+        #[clap(long)]
+        from: Option<String>,
+        /// End: Unix ms integer or YYYY-MM-DD (UTC midnight)
+        #[clap(long)]
+        to: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -62,7 +82,10 @@ enum Command {
 ///
 /// Returns None for message types that should not be stored (read receipts,
 /// typing indicators, call messages, etc.).
-fn content_to_event(content: &Content) -> Option<(String, String, u128)> {
+fn content_to_event(
+    content: &Content,
+    phone_to_uuid: &HashMap<String, String>,
+) -> Option<(String, String, u128)> {
     let sender_uuid = content.metadata.sender.raw_uuid().to_string();
     let sender = format!("@{}:signal", sender_uuid);
     let ts = content.metadata.timestamp as u128;
@@ -161,10 +184,15 @@ fn content_to_event(content: &Content) -> Option<(String, String, u128)> {
             let ts = sent.timestamp() as u128;
 
             let room = group_room_name(msg.group_v2.as_ref()).unwrap_or_else(|| {
-                sent.destination_service_id
-                    .as_deref()
-                    .unwrap_or("unknown")
-                    .to_owned()
+                if let Some(sid) = sent.destination_service_id.as_deref() {
+                    return sid.to_owned();
+                }
+                if let Some(e164) = sent.destination_e164.as_deref() {
+                    if let Some(uuid) = phone_to_uuid.get(e164) {
+                        return uuid.clone();
+                    }
+                }
+                "unknown".to_owned()
             });
 
             // Outgoing reaction
@@ -374,10 +402,12 @@ async fn export_history(
 
     // Pre-load every event_id already on disk across all rooms so we can
     // skip duplicates even when room names shift between runs.
+    // Skip "unknown" so that mis-routed events from a previous run are
+    // re-processed and land in the correct room.
     let mut seen: HashSet<String> = HashSet::new();
     if let Ok(entries) = std::fs::read_dir(matrixdir_path) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
+            if entry.path().is_dir() && entry.file_name() != "unknown" {
                 let room = matrixdir::roomname::decode(
                     &entry.file_name().to_string_lossy(),
                 );
@@ -392,6 +422,13 @@ async fn export_history(
 
     // 1:1 conversations: contact.uuid is the ACI, convert to ServiceId for Thread
     let contacts: Vec<_> = manager.store().contacts().await?.collect();
+
+    // Build phone→uuid map for routing outgoing messages that only have destination_e164
+    let phone_to_uuid: HashMap<String, String> = contacts
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .filter_map(|c| c.phone_number.as_ref().map(|p| (p.to_string(), c.uuid.to_string())))
+        .collect();
     for result in contacts {
         let contact = match result {
             Ok(c) => c,
@@ -402,6 +439,23 @@ async fn export_history(
         };
         let contact_uuid = contact.uuid.to_string();
         let room = contact_uuid.clone();
+
+        // Write contact profile to contacts/<uuid>.json
+        let phone = contact
+            .phone_number
+            .as_ref()
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let contact_json = json!({
+            "uuid": contact_uuid,
+            "displayname": contact.name,
+            "phone_number": phone,
+            "expire_timer": contact.expire_timer,
+        });
+        match matrixdir.write_contact(&contact_uuid, &(contact_json.to_string() + "\n")) {
+            Ok(()) => {}
+            Err(e) => eprintln!("Contact write error: {e}"),
+        }
 
         // m.room.member for the contact
         let member_event = json!({
@@ -436,7 +490,7 @@ async fn export_history(
 
         let service_id: ServiceId = Aci::from_uuid_bytes(contact.uuid.into_bytes()).into();
         let thread = Thread::Contact(service_id);
-        total_new += write_thread(manager, &thread, matrixdir, &mut seen).await;
+        total_new += write_thread(manager, &thread, matrixdir, &mut seen, &phone_to_uuid).await;
     }
 
     // Group conversations
@@ -483,7 +537,7 @@ async fn export_history(
         }
 
         let thread = Thread::Group(master_key);
-        total_new += write_thread(manager, &thread, matrixdir, &mut seen).await;
+        total_new += write_thread(manager, &thread, matrixdir, &mut seen, &phone_to_uuid).await;
     }
 
     eprintln!("History export complete: {total_new} new events imported, {total_state} state events written.");
@@ -496,7 +550,17 @@ async fn write_thread(
     thread: &Thread,
     matrixdir: &mut matrixdir::MatrixDirWriter,
     seen: &mut HashSet<String>,
+    phone_to_uuid: &HashMap<String, String>,
 ) -> usize {
+    // The thread tells us exactly which room these messages belong to.
+    // Use it as a fallback when message-level routing fails (e.g. outgoing
+    // SyncMessages that lack destination_service_id and have an e164 not in
+    // the contacts store).
+    let thread_room = match thread {
+        Thread::Contact(service_id) => service_id.raw_uuid().to_string(),
+        Thread::Group(master_key) => hex::encode(master_key),
+    };
+
     let messages = match manager.store().messages(thread, 0..).await {
         Ok(m) => m,
         Err(e) => {
@@ -510,7 +574,11 @@ async fn write_thread(
     // the order presage returns them.
     let mut events: Vec<(String, String, u128)> = messages
         .filter_map(|r| r.ok())
-        .filter_map(|content| content_to_event(&content))
+        .filter_map(|content| {
+            let (event, room, ts) = content_to_event(&content, phone_to_uuid)?;
+            let room = if room == "unknown" { thread_room.clone() } else { room };
+            Some((event, room, ts))
+        })
         .collect();
     events.sort_unstable_by_key(|&(_, _, ts)| ts);
 
@@ -558,6 +626,15 @@ async fn receive_live(
         }
     });
 
+    let phone_to_uuid: HashMap<String, String> = manager
+        .store()
+        .contacts()
+        .await
+        .unwrap_or_else(|_| Box::new(std::iter::empty()))
+        .filter_map(|r| r.ok())
+        .filter_map(|c| c.phone_number.as_ref().map(|p| (p.to_string(), c.uuid.to_string())))
+        .collect();
+
     eprintln!("Receiving messages (Ctrl+C to stop)...");
 
     let messages = manager.receive_messages().await?;
@@ -568,7 +645,7 @@ async fn receive_live(
             while let Some(received) = messages.next().await {
                 match received {
                     Received::Content(content) => {
-                        if let Some(triple) = content_to_event(&content) {
+                        if let Some(triple) = content_to_event(&content, &phone_to_uuid) {
                             eprintln!("Event in {}", triple.1);
                             let _ = tx.send(triple);
                         }
@@ -589,6 +666,351 @@ async fn receive_live(
 }
 
 // ---------------------------------------------------------------------------
+// Inspect helpers
+// ---------------------------------------------------------------------------
+
+/// Parse a timestamp string: bare integer → Unix ms, "YYYY-MM-DD" → UTC midnight ms.
+fn parse_ts(s: &str) -> Result<u128> {
+    if let Ok(ms) = s.parse::<u128>() {
+        return Ok(ms);
+    }
+    // Accept YYYY-MM-DD
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() == 3 {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            parts[0].parse::<u128>(),
+            parts[1].parse::<u128>(),
+            parts[2].parse::<u128>(),
+        ) {
+            // Days since epoch: use a simple formula (no leap-second awareness needed here)
+            let months = [0u128, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+            if m >= 1 && m <= 12 && d >= 1 {
+                let year = y;
+                let leap_days = (year - 1) / 4 - (year - 1) / 100 + (year - 1) / 400;
+                let leap_this = if m > 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) { 1 } else { 0 };
+                let days = (year - 1970) * 365 + leap_days - 477 /* leap days 1970 baseline */ + months[(m - 1) as usize] + leap_this + (d - 1);
+                return Ok(days * 86_400_000);
+            }
+        }
+    }
+    bail!("Cannot parse timestamp {:?}; expected Unix ms or YYYY-MM-DD", s)
+}
+
+/// Format a Unix millisecond timestamp as "YYYY-MM-DD HH:MM:SS".
+fn format_ts(ms: u128) -> String {
+    let secs = ms / 1000;
+    let s = secs % 60;
+    let m = (secs / 60) % 60;
+    let h = (secs / 3600) % 24;
+    let days = secs / 86400;
+    // Gregorian calendar computation
+    let mut year = 1970u128;
+    let mut rem = days;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days_in_year = if leap { 366 } else { 365 };
+        if rem < days_in_year { break; }
+        rem -= days_in_year;
+        year += 1;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days: [u128; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 1u128;
+    for &md in &month_days {
+        if rem < md { break; }
+        rem -= md;
+        month += 1;
+    }
+    let day = rem + 1;
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}")
+}
+
+/// Resolve a room by prefix match. Errors if 0 or >1 rooms match.
+fn resolve_room(matrixdir: &matrixdir::MatrixDirReader, prefix: &str) -> Result<String> {
+    let matches: Vec<String> = matrixdir
+        .rooms()
+        .into_iter()
+        .map(|r| r.name())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    match matches.len() {
+        0 => bail!("No room matches prefix {:?}", prefix),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => bail!("Ambiguous prefix {:?} matches: {}", prefix, matches.join(", ")),
+    }
+}
+
+/// Build a UUID→displayname map from state events and the contacts/ directory.
+fn display_name_map(
+    state_events: &[String],
+    matrixdir: &matrixdir::MatrixDirReader,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    // Load from contacts/ first (lower priority; state events can override)
+    for uuid in matrixdir.contact_uuids() {
+        if let Ok(json) = matrixdir.read_contact(&uuid) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                if let Some(name) = v["displayname"].as_str() {
+                    map.insert(uuid, name.to_owned());
+                }
+            }
+        }
+    }
+    // Override with displaynames from m.room.member state events
+    for line in state_events {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if v["type"] == "m.room.member" {
+                if let (Some(state_key), Some(name)) = (
+                    v["state_key"].as_str(),
+                    v["content"]["displayname"].as_str(),
+                ) {
+                    // state_key is "@<uuid>:signal"
+                    let uuid = state_key
+                        .trim_start_matches('@')
+                        .split(':')
+                        .next()
+                        .unwrap_or(state_key);
+                    if !name.is_empty() {
+                        map.insert(uuid.to_owned(), name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// Inspect commands (read-only, no presage connection)
+// ---------------------------------------------------------------------------
+
+fn cmd_contacts(matrixdir: &matrixdir::MatrixDirReader) -> Result<()> {
+    let mut uuids = matrixdir.contact_uuids();
+    uuids.sort();
+    if uuids.is_empty() {
+        println!("No contacts found. Run 'sync' first.");
+        return Ok(());
+    }
+    println!("{:<38}  {:<30}  {:<18}  expire_timer", "UUID", "displayname", "phone");
+    println!("{}", "-".repeat(100));
+    for uuid in uuids {
+        let json = matrixdir.read_contact(&uuid).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        println!(
+            "{:<38}  {:<30}  {:<18}  {}",
+            uuid,
+            v["displayname"].as_str().unwrap_or(""),
+            v["phone_number"].as_str().unwrap_or(""),
+            v["expire_timer"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+/// Return the best human-readable name for a room.
+/// For groups: the `m.room.name` state event.
+/// For 1:1s (room name is a UUID): the contact's displayname from contacts/.
+fn room_display_name(room_name: &str, state: &[String], matrixdir: &matrixdir::MatrixDirReader) -> String {
+    // Groups have an explicit m.room.name
+    if let Some(name) = state
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "m.room.name")
+        .filter_map(|v| v["content"]["name"].as_str().map(str::to_owned))
+        .last()
+    {
+        return name;
+    }
+    // 1:1: room name is the contact UUID
+    if let Ok(json) = matrixdir.read_contact(room_name) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+            if let Some(name) = v["displayname"].as_str() {
+                if !name.is_empty() {
+                    return name.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn cmd_rooms(matrixdir: &matrixdir::MatrixDirReader) -> Result<()> {
+    let mut rooms = matrixdir.rooms();
+    rooms.sort_by_key(|r| r.name());
+    if rooms.is_empty() {
+        println!("No rooms found. Run 'sync' first.");
+        return Ok(());
+    }
+    println!(
+        "{:<40}  {:<30}  {:>7}  {:>7}  {}",
+        "room-id", "display-name", "members", "events", "first-date"
+    );
+    println!("{}", "-".repeat(110));
+    for room in rooms {
+        let name = room.name();
+        let state = room.state_events();
+
+        let display_name = room_display_name(&name, &state, matrixdir);
+
+        // Count members from m.room.member (join)
+        let members = state
+            .iter()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "m.room.member" && v["content"]["membership"] == "join")
+            .count();
+
+        // Scan events for count and first timestamp
+        let mut event_count = 0usize;
+        let mut first_ts: Option<u128> = None;
+        for item in room.messages(false).flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&item) {
+                if let Some(ts) = v["origin_server_ts"].as_u64() {
+                    let ts = ts as u128;
+                    first_ts = Some(first_ts.map_or(ts, |f: u128| f.min(ts)));
+                }
+            }
+            event_count += 1;
+        }
+
+        let first_date = first_ts
+            .map(|ts| format_ts(ts)[..10].to_owned())
+            .unwrap_or_default();
+
+        // Truncate room name for display
+        let name_display = if name.len() > 40 { &name[..40] } else { &name };
+        let display_trunc = if display_name.len() > 30 { &display_name[..30] } else { &display_name };
+
+        println!(
+            "{:<40}  {:<30}  {:>7}  {:>7}  {}",
+            name_display, display_trunc, members, event_count, first_date
+        );
+    }
+    Ok(())
+}
+
+fn cmd_room(matrixdir: &matrixdir::MatrixDirReader, prefix: &str) -> Result<()> {
+    let room_name = resolve_room(matrixdir, prefix)?;
+    let room = matrixdir.rooms().into_iter().find(|r| r.name() == room_name).unwrap();
+    let state = room.state_events();
+    let names = display_name_map(&state, matrixdir);
+
+    let display_name = room_display_name(&room_name, &state, matrixdir);
+
+    println!("Room: {}", room_name);
+    if !display_name.is_empty() {
+        println!("Name: {}", display_name);
+    }
+
+    // Members
+    let members: Vec<_> = state
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "m.room.member" && v["content"]["membership"] == "join")
+        .filter_map(|v| v["state_key"].as_str().map(str::to_owned))
+        .collect();
+
+    println!("\nMembers ({}):", members.len());
+    for state_key in &members {
+        let uuid = state_key.trim_start_matches('@').split(':').next().unwrap_or(state_key);
+        let display = names.get(uuid).map(String::as_str).unwrap_or(uuid);
+        println!("  {} ({})", display, uuid);
+    }
+
+    // Stats
+    let mut event_count = 0usize;
+    let mut first_ts: Option<u128> = None;
+    let mut last_ts: Option<u128> = None;
+    let mut per_sender: HashMap<String, usize> = HashMap::new();
+
+    for item in room.messages(false).flatten() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&item) {
+            if let Some(ts) = v["origin_server_ts"].as_u64() {
+                let ts = ts as u128;
+                first_ts = Some(first_ts.map_or(ts, |f: u128| f.min(ts)));
+                last_ts = Some(last_ts.map_or(ts, |l: u128| l.max(ts)));
+            }
+            if let Some(sender) = v["sender"].as_str() {
+                *per_sender.entry(sender.to_owned()).or_default() += 1;
+            }
+        }
+        event_count += 1;
+    }
+
+    println!("\nStats:");
+    println!("  Events:     {}", event_count);
+    if let (Some(f), Some(l)) = (first_ts, last_ts) {
+        println!("  First:      {}", format_ts(f));
+        println!("  Last:       {}", format_ts(l));
+    }
+
+    if !per_sender.is_empty() {
+        println!("\nMessages by sender:");
+        let mut senders: Vec<_> = per_sender.iter().collect();
+        senders.sort_by(|a, b| b.1.cmp(a.1));
+        for (sender, count) in senders {
+            let uuid = sender.trim_start_matches('@').split(':').next().unwrap_or(sender);
+            let display = names.get(uuid).map(String::as_str).unwrap_or(uuid);
+            println!("  {:>5}  {}", count, display);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_messages(
+    matrixdir: &matrixdir::MatrixDirReader,
+    prefix: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<()> {
+    let room_name = resolve_room(matrixdir, prefix)?;
+    let room = matrixdir.rooms().into_iter().find(|r| r.name() == room_name).unwrap();
+    let state = room.state_events();
+    let names = display_name_map(&state, matrixdir);
+
+    let from_ts = from.map(parse_ts).transpose()?;
+    let to_ts = to.map(parse_ts).transpose()?;
+
+    let mut events: Vec<(u128, serde_json::Value)> = room
+        .messages(false)
+        .flatten()
+        .filter_map(|item| serde_json::from_str::<serde_json::Value>(&item).ok())
+        .filter_map(|v| {
+            let ts = v["origin_server_ts"].as_u64().map(|t| t as u128)?;
+            Some((ts, v))
+        })
+        .filter(|(ts, _)| from_ts.map_or(true, |f| *ts >= f) && to_ts.map_or(true, |t| *ts < t))
+        .collect();
+    events.sort_unstable_by_key(|(ts, _)| *ts);
+
+    for (ts, v) in events {
+        let sender = v["sender"].as_str().unwrap_or("");
+        let uuid = sender.trim_start_matches('@').split(':').next().unwrap_or(sender);
+        let display = names.get(uuid).map(String::as_str).unwrap_or(uuid);
+        let ts_str = format_ts(ts);
+
+        let content = match v["type"].as_str() {
+            Some("m.room.message") => {
+                let body = v["content"]["body"].as_str().unwrap_or("");
+                if body.len() > 120 {
+                    format!("{}…", &body[..120])
+                } else {
+                    body.to_owned()
+                }
+            }
+            Some("m.reaction") => {
+                let emoji = v["content"]["m.relates_to"]["key"].as_str().unwrap_or("?");
+                format!("reacted with {}", emoji)
+            }
+            Some(t) => t.to_owned(),
+            None => continue,
+        };
+
+        println!("{}  {:<25}  {}", ts_str, display, content);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -600,6 +1022,31 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt::init();
     }
 
+    // Inspect subcommands only need a reader — no lock, no presage connection.
+    match &cli.command {
+        Command::Contacts => {
+            let md = matrixdir::MatrixDir::new_reader(cli.path.clone())
+                .context("Failed to open matrixdir")?;
+            return cmd_contacts(&md);
+        }
+        Command::Rooms => {
+            let md = matrixdir::MatrixDir::new_reader(cli.path.clone())
+                .context("Failed to open matrixdir")?;
+            return cmd_rooms(&md);
+        }
+        Command::Room { name } => {
+            let md = matrixdir::MatrixDir::new_reader(cli.path.clone())
+                .context("Failed to open matrixdir")?;
+            return cmd_room(&md, name);
+        }
+        Command::Messages { room, from, to } => {
+            let md = matrixdir::MatrixDir::new_reader(cli.path.clone())
+                .context("Failed to open matrixdir")?;
+            return cmd_messages(&md, room, from.as_deref(), to.as_deref());
+        }
+        _ => {}
+    }
+
     std::fs::create_dir_all(&cli.path).context("Failed to create output directory")?;
     let mut matrixdir =
         matrixdir::MatrixDir::new_writer(cli.path.clone()).context("Failed to open matrixdir")?;
@@ -609,6 +1056,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Sync => export_history(&manager, &cli.path, &mut matrixdir).await?,
         Command::Follow => receive_live(manager, matrixdir).await?,
+        _ => unreachable!(),
     }
 
     Ok(())

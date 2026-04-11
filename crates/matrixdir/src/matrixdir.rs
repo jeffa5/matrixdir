@@ -3,6 +3,7 @@ use crate::matrixroomdir::MatrixRoomDir;
 use crate::read_write::ReaderWriter;
 use crate::roomname;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 pub struct MatrixDir<RW> {
@@ -32,7 +33,7 @@ impl MatrixDir<crate::read_write::Write> {
     pub fn reload_rooms(&mut self) -> std::io::Result<()> {
         for entry in self.path.read_dir()? {
             let entry = entry?;
-            if entry.path().is_dir() {
+            if entry.path().is_dir() && entry.file_name() != "contacts" {
                 let room = MatrixRoomDir::new_writer(entry.path())?;
                 let room_name = room.name();
                 self.rooms.insert(room_name, room);
@@ -69,13 +70,28 @@ impl MatrixDir<crate::read_write::Write> {
             .or_insert_with(|| MatrixRoomDir::new_writer(self.path.join(&encoded)).unwrap());
         room.write_state_event(event, timestamp)
     }
+
+    /// Write a contact profile JSON string to `contacts/<uuid>.json`.
+    pub fn write_contact(&mut self, uuid: &str, json: &str) -> std::io::Result<()> {
+        let contacts_dir = self.path.join("contacts");
+        if !contacts_dir.exists() {
+            std::fs::create_dir(&contacts_dir)?;
+        }
+        let path = contacts_dir.join(format!("{uuid}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(json.as_bytes())
+    }
 }
 
 impl MatrixDir<crate::read_write::Read> {
     pub fn reload_rooms(&mut self) -> std::io::Result<()> {
         for entry in self.path.read_dir()? {
             let entry = entry?;
-            if entry.path().is_dir() {
+            if entry.path().is_dir() && entry.file_name() != "contacts" {
                 let room = MatrixRoomDir::new_reader(entry.path())?;
                 let room_name = room.name();
                 self.rooms.insert(room_name, room);
@@ -96,6 +112,26 @@ impl MatrixDir<crate::read_write::Read> {
         };
         s.reload_rooms()?;
         Ok(s)
+    }
+
+    /// List UUIDs of all contacts stored in `contacts/`.
+    pub fn contact_uuids(&self) -> Vec<String> {
+        let contacts_dir = self.path.join("contacts");
+        std::fs::read_dir(&contacts_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json").map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// Read the JSON string for a contact by UUID.
+    pub fn read_contact(&self, uuid: &str) -> std::io::Result<String> {
+        let path = self.path.join("contacts").join(format!("{uuid}.json"));
+        std::fs::read_to_string(path)
     }
 }
 

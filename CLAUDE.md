@@ -20,6 +20,21 @@ To run only one crate's binary:
 cargo run -p mdsync-matrix -- <homeserver> <username>
 ```
 
+`mdsync-signal` lives in its own Cargo workspace (separate from the top-level one) due to a native `sqlite3` link conflict between `presage-store-sqlite` and `matrix-sdk-sqlite`. Build and run it with:
+
+```sh
+cargo build --manifest-path crates/mdsync-signal/Cargo.toml
+cargo run   --manifest-path crates/mdsync-signal/Cargo.toml -- [OPTIONS]
+
+# First run: prints QR code — scan with Signal app to link as secondary device
+cargo run --manifest-path crates/mdsync-signal/Cargo.toml -- --path ./signal-archive --db ./signal.db3
+
+# Export all stored history, then exit
+cargo run --manifest-path crates/mdsync-signal/Cargo.toml -- --path ./signal-archive --db ./signal.db3 --history
+
+# Subsequent runs reconnect automatically and receive live messages
+```
+
 ## Architecture
 
 ### Workspace crates
@@ -54,3 +69,13 @@ Files are named by the millisecond timestamp of their first event. The writer al
 ### mdsync-matrix
 
 Connects to a Matrix homeserver via `matrix-sdk`, registers async handlers for `AnySyncTimelineEvent`, extracts room name and server timestamp, and calls `MatrixDir::write_event`. Handles SAS emoji device verification interactively.
+
+### mdsync-signal
+
+Links to Signal as a secondary device (like Signal Desktop) via `presage` + `presage-store-sqlite`. On first run, displays a QR code to scan; subsequent runs reconnect automatically using the stored registration in the SQLite database.
+
+Receives `Content` events from a presage `receive_messages()` stream and writes them to matrixdir in **Matrix event format** (`m.room.message`, `m.reaction`) so the same reader tooling works across both Matrix and Signal archives. Room names are hex-encoded group master keys for groups, or sender UUIDs for 1:1 conversations.
+
+`--history` mode iterates all contacts and groups in the presage store and bulk-exports their full message history to matrixdir, then exits.
+
+Lives in its own Cargo workspace (`crates/mdsync-signal/Cargo.toml`) due to a native `sqlite3` link conflict between presage and matrix-sdk.

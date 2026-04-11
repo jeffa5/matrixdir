@@ -4,3 +4,8 @@ members = [
   "crates/matrixdir",
   "crates/mdsync-matrix",
 ]
+# mdsync-signal is intentionally excluded: presage-store-sqlite and
+# matrix-sdk-sqlite both link the native sqlite3 library via incompatible
+# libsqlite3-sys forks, so mdsync-signal lives in its own workspace at
+# crates/mdsync-signal/Cargo.toml.
+

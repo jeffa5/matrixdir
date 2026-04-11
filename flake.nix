@@ -105,11 +105,21 @@
         pkgs.pkg-config
         pkgs.sqlite
 
+        # required to build boring-sys (Signal's BoringSSL bindings) for mdsync-signal
+        pkgs.cmake
+        pkgs.go
+        pkgs.perl
+        pkgs.protobuf
+        pkgs.llvmPackages.libclang
+
         # for notifications
         pkgs.libnotify
       ];
 
       PROTOC = "${pkgs.protobuf}/bin/protoc";
+      PROTOC_INCLUDE = "${pkgs.protobuf}/include";
+      LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+      BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.llvmPackages.libclang.lib}/lib/clang/${pkgs.llvmPackages.libclang.version}/include -isystem ${pkgs.glibc.dev}/include";
     };
   };
 }

@@ -139,4 +139,8 @@ impl<RW: ReaderWriter> MatrixDir<RW> {
     pub fn rooms(&self) -> Vec<&MatrixRoomDir<RW>> {
         self.rooms.values().collect()
     }
+
+    pub fn attachment_dir(&self, room_name: &str) -> PathBuf {
+        self.path.join(roomname::encode(room_name)).join("attachments")
+    }
 }

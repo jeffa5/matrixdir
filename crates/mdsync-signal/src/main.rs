@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
 use qrcode::QrCode;
 use image::Luma;
@@ -77,15 +78,131 @@ enum Command {
 // Event conversion
 // ---------------------------------------------------------------------------
 
-/// Convert a presage Content message to a Matrix-compatible JSON event string,
-/// a conversation room name, and a millisecond timestamp.
+fn ext_for_content_type(ct: &str) -> &str {
+    match ct {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "audio/aac" => "aac",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+fn msgtype_for_content_type(ct: &str) -> &str {
+    if ct.starts_with("image/") {
+        "m.image"
+    } else if ct.starts_with("video/") {
+        "m.video"
+    } else if ct.starts_with("audio/") {
+        "m.audio"
+    } else {
+        "m.file"
+    }
+}
+
+/// Download all attachments from `atts` into `attachments_dir`, returning one
+/// event JSON string per attachment.  Failures are logged and skipped.
+async fn download_attachments(
+    manager: &Manager<SqliteStore, Registered>,
+    atts: &[presage::proto::AttachmentPointer],
+    caption: Option<&str>,
+    sender: &str,
+    ts: u128,
+    sender_uuid: &str,
+    attachments_dir: &std::path::Path,
+) -> Vec<String> {
+    if atts.is_empty() {
+        return vec![];
+    }
+    if let Err(e) = std::fs::create_dir_all(attachments_dir) {
+        error!("Failed to create attachments dir: {e}");
+        return vec![];
+    }
+    let mut events = Vec::new();
+    for (idx, att) in atts.iter().enumerate() {
+        let declared_size = att.size.unwrap_or(0);
+        info!(
+            "Downloading attachment {idx}: {} {} ({} bytes declared, cdn_id={})",
+            att.content_type(),
+            att.file_name(),
+            declared_size,
+            att.cdn_number(),
+        );
+        let data = {
+            let mut result = Err(anyhow::anyhow!("no attempts"));
+            for attempt in 1..=5 {
+                match manager.get_attachment(att).await {
+                    Ok(d) => { result = Ok(d); break; }
+                    Err(e) => {
+                        warn!("Attachment {idx} attempt {attempt}/5 failed (declared {declared_size} bytes): {e}");
+                        result = Err(anyhow::anyhow!("{e:#?}"));
+                        tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+                    }
+                }
+            }
+            match result {
+                Ok(d) => d,
+                Err(e) => { error!("Giving up on attachment {idx} ({declared_size} bytes declared): {e}"); continue; }
+            }
+        };
+        let ct = att.content_type();
+        let orig_name = att.file_name();
+        // Sanitize: strip path separators from the original name
+        let safe_name = orig_name.replace(['/', '\\'], "_");
+        let stored_name = if std::path::Path::new(&safe_name).extension().is_some() && !safe_name.is_empty() {
+            format!("{ts}-{idx}-{safe_name}")
+        } else {
+            let stem = if safe_name.is_empty() { "attachment".to_owned() } else { safe_name };
+            format!("{ts}-{idx}-{stem}.{}", ext_for_content_type(ct))
+        };
+        let file_path = attachments_dir.join(&stored_name);
+        info!("Saving attachment {stored_name} ({ct}, {} bytes)", data.len());
+        if let Err(e) = std::fs::write(&file_path, &data) {
+            error!("Failed to write attachment {stored_name}: {e}");
+            continue;
+        }
+        let size = data.len();
+        let body = if idx == 0 {
+            caption.unwrap_or(&stored_name).to_owned()
+        } else {
+            stored_name.clone()
+        };
+        let event_id = format!("${}:{}:att{}", ts, sender_uuid, idx);
+        let event = json!({
+            "type": "m.room.message",
+            "sender": sender,
+            "origin_server_ts": ts,
+            "event_id": event_id,
+            "content": {
+                "msgtype": msgtype_for_content_type(ct),
+                "body": body,
+                "url": format!("attachments/{stored_name}"),
+                "info": { "mimetype": ct, "size": size },
+            }
+        });
+        events.push(event.to_string() + "\n");
+    }
+    events
+}
+
+/// Convert a presage Content message to Matrix-compatible JSON event strings,
+/// a conversation room name, and millisecond timestamps.
 ///
-/// Returns None for message types that should not be stored (read receipts,
-/// typing indicators, call messages, etc.).
-fn content_to_event(
+/// Returns an empty Vec for message types that should not be stored (read
+/// receipts, typing indicators, call messages, etc.).
+async fn content_to_event(
     content: &Content,
     phone_to_uuid: &HashMap<String, String>,
-) -> Option<(String, String, u128)> {
+    manager: &Manager<SqliteStore, Registered>,
+    attachments_dir: &std::path::Path,
+) -> Vec<(String, String, u128)> {
     let sender_uuid = content.metadata.sender.raw_uuid().to_string();
     let sender = format!("@{}:signal", sender_uuid);
     let ts = content.metadata.timestamp as u128;
@@ -123,7 +240,7 @@ fn content_to_event(
             // Reaction (skip removals — they don't map cleanly to Matrix redactions here)
             if let Some(reaction) = &msg.reaction {
                 if reaction.remove() {
-                    return None;
+                    return vec![];
                 }
                 let event = json!({
                     "type": "m.reaction",
@@ -141,32 +258,20 @@ fn content_to_event(
                         }
                     }
                 });
-                return Some((event.to_string() + "\n", room, ts));
+                return vec![(event.to_string() + "\n", room, ts)];
             }
 
-            // Attachment (first one; body becomes the caption if present)
-            if let Some(att) = msg.attachments.first() {
-                let msgtype = if att.content_type().starts_with("image/") {
-                    "m.image"
-                } else {
-                    "m.file"
-                };
-                let body = msg
-                    .body
-                    .as_deref()
-                    .unwrap_or_else(|| att.file_name());
-                let event = json!({
-                    "type": "m.room.message",
-                    "sender": sender,
-                    "origin_server_ts": ts,
-                    "event_id": make_event_id(ts),
-                    "content": { "msgtype": msgtype, "body": body }
-                });
-                return Some((event.to_string() + "\n", room, ts));
+            // Attachments — download all of them
+            if !msg.attachments.is_empty() {
+                let jsons = download_attachments(
+                    manager, &msg.attachments, msg.body.as_deref(),
+                    &sender, ts, &sender_uuid, attachments_dir,
+                ).await;
+                return jsons.into_iter().map(|j| (j, room.clone(), ts)).collect();
             }
 
             // Plain text
-            let body = msg.body.as_deref()?;
+            let Some(body) = msg.body.as_deref() else { return vec![]; };
             let event = json!({
                 "type": "m.room.message",
                 "sender": sender,
@@ -174,12 +279,12 @@ fn content_to_event(
                 "event_id": make_event_id(ts),
                 "content": { "msgtype": "m.text", "body": body }
             });
-            Some((event.to_string() + "\n", room, ts))
+            vec![(event.to_string() + "\n", room, ts)]
         }
 
         ContentBody::SynchronizeMessage(sync) => {
-            let sent = sync.sent.as_ref()?;
-            let msg = sent.message.as_ref()?;
+            let Some(sent) = sync.sent.as_ref() else { return vec![]; };
+            let Some(msg) = sent.message.as_ref() else { return vec![]; };
             // Use the sync timestamp (when sent) rather than metadata timestamp
             let ts = sent.timestamp() as u128;
 
@@ -198,7 +303,7 @@ fn content_to_event(
             // Outgoing reaction
             if let Some(reaction) = &msg.reaction {
                 if reaction.remove() {
-                    return None;
+                    return vec![];
                 }
                 let event = json!({
                     "type": "m.reaction",
@@ -216,32 +321,20 @@ fn content_to_event(
                         }
                     }
                 });
-                return Some((event.to_string() + "\n", room, ts));
+                return vec![(event.to_string() + "\n", room, ts)];
             }
 
-            // Outgoing attachment
-            if let Some(att) = msg.attachments.first() {
-                let msgtype = if att.content_type().starts_with("image/") {
-                    "m.image"
-                } else {
-                    "m.file"
-                };
-                let body = msg
-                    .body
-                    .as_deref()
-                    .unwrap_or_else(|| att.file_name());
-                let event = json!({
-                    "type": "m.room.message",
-                    "sender": sender,
-                    "origin_server_ts": ts,
-                    "event_id": make_event_id(ts),
-                    "content": { "msgtype": msgtype, "body": body }
-                });
-                return Some((event.to_string() + "\n", room, ts));
+            // Outgoing attachments — download all of them
+            if !msg.attachments.is_empty() {
+                let jsons = download_attachments(
+                    manager, &msg.attachments, msg.body.as_deref(),
+                    &sender, ts, &sender_uuid, attachments_dir,
+                ).await;
+                return jsons.into_iter().map(|j| (j, room.clone(), ts)).collect();
             }
 
             // Outgoing text
-            let body = msg.body.as_deref()?;
+            let Some(body) = msg.body.as_deref() else { return vec![]; };
             let event = json!({
                 "type": "m.room.message",
                 "sender": sender,
@@ -249,11 +342,11 @@ fn content_to_event(
                 "event_id": make_event_id(ts),
                 "content": { "msgtype": "m.text", "body": body }
             });
-            Some((event.to_string() + "\n", room, ts))
+            vec![(event.to_string() + "\n", room, ts)]
         }
 
         // Skip typing indicators, read receipts, call messages, stories, etc.
-        _ => None,
+        _ => vec![],
     }
 }
 
@@ -273,7 +366,7 @@ fn show_qr(data: &str) {
     let code = match QrCode::new(data.as_bytes()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Failed to generate QR code: {e}");
+            error!("Failed to generate QR code: {e}");
             return;
         }
     };
@@ -286,14 +379,14 @@ fn show_qr(data: &str) {
 
     let path = std::env::temp_dir().join("mdsync-signal-qr.png");
     if let Err(e) = image.save(&path) {
-        eprintln!("Failed to save QR image: {e}");
+        error!("Failed to save QR image: {e}");
         return;
     }
 
-    eprintln!("QR code saved to {}", path.display());
+    info!("QR code saved to {}", path.display());
     if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
-        eprintln!("Could not open image viewer: {e}");
-        eprintln!("Open {} manually to scan the QR code.", path.display());
+        warn!("Could not open image viewer: {e}");
+        info!("Open {} manually to scan the QR code.", path.display());
     }
 }
 
@@ -319,12 +412,12 @@ async fn open_or_link_manager(cli: &Cli) -> Result<Manager<SqliteStore, Register
     // Try loading an existing registration first; if the store is empty, link.
     match Manager::load_registered(store).await {
         Ok(manager) => {
-            eprintln!("Loaded existing Signal registration.");
+            info!("Loaded existing Signal registration.");
             Ok(manager)
         }
         Err(_) => {
-            eprintln!("No Signal registration found. Linking as secondary device...");
-            eprintln!("Open Signal on your phone → Settings → Linked Devices → Link New Device");
+            info!("No Signal registration found. Linking as secondary device...");
+            info!("Open Signal on your phone → Settings → Linked Devices → Link New Device");
 
             let store = open_store(&cli.db).await?;
             let (tx, rx) = oneshot::channel();
@@ -340,10 +433,10 @@ async fn open_or_link_manager(cli: &Cli) -> Result<Manager<SqliteStore, Register
                 async move {
                     match rx.await {
                         Ok(url) => {
-                            eprintln!("Provisioning URL: {url}");
+                            info!("Provisioning URL: {url}");
                             show_qr(url.as_str());
                         }
-                        Err(_) => eprintln!("Device linking was cancelled"),
+                        Err(_) => warn!("Device linking was cancelled"),
                     }
                 },
             )
@@ -390,7 +483,7 @@ async fn export_history(
     matrixdir_path: &std::path::Path,
     matrixdir: &mut matrixdir::MatrixDirWriter,
 ) -> Result<()> {
-    eprintln!("Exporting Signal history...");
+    info!("Exporting Signal history...");
 
     // Millisecond timestamp for this sync run — used to name the state file.
     let sync_ts = std::time::SystemTime::now()
@@ -415,7 +508,7 @@ async fn export_history(
             }
         }
     }
-    eprintln!("{} events already on disk, skipping duplicates.", seen.len());
+    info!("{} events already on disk, skipping duplicates.", seen.len());
 
     let mut total_new = 0usize;
     let mut total_state = 0usize;
@@ -433,7 +526,7 @@ async fn export_history(
         let contact = match result {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("Skipping contact: {e}");
+                warn!("Skipping contact: {e}");
                 continue;
             }
         };
@@ -454,7 +547,7 @@ async fn export_history(
         });
         match matrixdir.write_contact(&contact_uuid, &(contact_json.to_string() + "\n")) {
             Ok(()) => {}
-            Err(e) => eprintln!("Contact write error: {e}"),
+            Err(e) => error!("Contact write error: {e}"),
         }
 
         // m.room.member for the contact
@@ -471,7 +564,7 @@ async fn export_history(
         });
         match matrixdir.write_state_event(&(member_event.to_string() + "\n"), room.clone(), sync_ts) {
             Ok(()) => total_state += 1,
-            Err(e) => eprintln!("State write error: {e}"),
+            Err(e) => error!("State write error: {e}"),
         }
 
         // m.room.member for ourselves in this 1:1 room
@@ -485,7 +578,7 @@ async fn export_history(
         });
         match matrixdir.write_state_event(&(self_event.to_string() + "\n"), room.clone(), sync_ts) {
             Ok(()) => total_state += 1,
-            Err(e) => eprintln!("State write error: {e}"),
+            Err(e) => error!("State write error: {e}"),
         }
 
         let service_id: ServiceId = Aci::from_uuid_bytes(contact.uuid.into_bytes()).into();
@@ -499,7 +592,7 @@ async fn export_history(
         let (master_key, group) = match result {
             Ok(g) => g,
             Err(e) => {
-                eprintln!("Skipping group: {e}");
+                warn!("Skipping group: {e}");
                 continue;
             }
         };
@@ -516,7 +609,7 @@ async fn export_history(
         });
         match matrixdir.write_state_event(&(name_event.to_string() + "\n"), room.clone(), sync_ts) {
             Ok(()) => total_state += 1,
-            Err(e) => eprintln!("State write error: {e}"),
+            Err(e) => error!("State write error: {e}"),
         }
 
         // m.room.member for each group member
@@ -532,7 +625,7 @@ async fn export_history(
             });
             match matrixdir.write_state_event(&(member_event.to_string() + "\n"), room.clone(), sync_ts) {
                 Ok(()) => total_state += 1,
-                Err(e) => eprintln!("State write error: {e}"),
+                Err(e) => error!("State write error: {e}"),
             }
         }
 
@@ -540,7 +633,7 @@ async fn export_history(
         total_new += write_thread(manager, &thread, matrixdir, &mut seen, &phone_to_uuid).await;
     }
 
-    eprintln!("History export complete: {total_new} new events imported, {total_state} state events written.");
+    info!("History export complete: {total_new} new events imported, {total_state} state events written.");
     Ok(())
 }
 
@@ -564,21 +657,25 @@ async fn write_thread(
     let messages = match manager.store().messages(thread, 0..).await {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("Failed to read thread {thread}: {e}");
+            error!("Failed to read thread {thread}: {e}");
             return 0;
         }
     };
 
+    info!("Processing thread {thread_room}");
+    let attachments_dir = matrixdir.attachment_dir(&thread_room);
+
     // Collect and sort chronologically before writing so that matrixdir's
     // append-to-latest-file logic groups events correctly regardless of
     // the order presage returns them.
-    let mut events: Vec<(String, String, u128)> = messages
-        .filter_map(|r| r.ok())
-        .filter_map(|content| {
-            let (event, _room, ts) = content_to_event(&content, phone_to_uuid)?;
-            Some((event, thread_room.clone(), ts))
-        })
-        .collect();
+    let mut events: Vec<(String, String, u128)> = Vec::new();
+    for content in messages.filter_map(|r| r.ok()) {
+        for (event, _room, ts) in
+            content_to_event(&content, phone_to_uuid, manager, &attachments_dir).await
+        {
+            events.push((event, thread_room.clone(), ts));
+        }
+    }
     events.sort_unstable_by_key(|&(_, _, ts)| ts);
 
     let mut written = 0;
@@ -589,12 +686,13 @@ async fn write_thread(
 
         if let Some(ref id) = event_id {
             if seen.contains(id) {
+                debug!("Skipping duplicate event {id}");
                 continue;
             }
         }
 
         if let Err(e) = matrixdir.write_event(&event, room, ts) {
-            eprintln!("Write error: {e}");
+            error!("Write error: {e}");
         } else {
             written += 1;
             if let Some(id) = event_id {
@@ -612,6 +710,7 @@ async fn write_thread(
 async fn receive_live(
     mut manager: Manager<SqliteStore, Registered>,
     mut matrixdir: matrixdir::MatrixDirWriter,
+    base_path: std::path::PathBuf,
 ) -> Result<()> {
     // Writer task pattern from mdsync-matrix: decouple the async event stream
     // from the synchronous matrixdir writes.
@@ -620,7 +719,7 @@ async fn receive_live(
     let writer = tokio::spawn(async move {
         while let Some((event, room, ts)) = rx.recv().await {
             if let Err(e) = matrixdir.write_event(&event, room, ts) {
-                eprintln!("Write error: {e}");
+                error!("Write error: {e}");
             }
         }
     });
@@ -634,7 +733,7 @@ async fn receive_live(
         .filter_map(|c| c.phone_number.as_ref().map(|p| (p.to_string(), c.uuid.to_string())))
         .collect();
 
-    eprintln!("Receiving messages (Ctrl+C to stop)...");
+    info!("Receiving messages (Ctrl+C to stop)...");
 
     let messages = manager.receive_messages().await?;
     pin_mut!(messages);
@@ -644,18 +743,36 @@ async fn receive_live(
             while let Some(received) = messages.next().await {
                 match received {
                     Received::Content(content) => {
-                        if let Some(triple) = content_to_event(&content, &phone_to_uuid) {
-                            eprintln!("Event in {}", triple.1);
+                        // Derive the room to compute the correct attachments dir.
+                        // For incoming DataMessage the room is sender UUID or group key;
+                        // for outgoing SyncMessage we use sender UUID as a fallback since
+                        // thread_room isn't known here.
+                        let room = match &content.body {
+                            ContentBody::DataMessage(msg) => group_room_name(msg.group_v2.as_ref())
+                                .unwrap_or_else(|| content.metadata.sender.raw_uuid().to_string()),
+                            ContentBody::SynchronizeMessage(sync) => sync
+                                .sent.as_ref()
+                                .and_then(|s| s.message.as_ref())
+                                .and_then(|m| group_room_name(m.group_v2.as_ref()))
+                                .unwrap_or_else(|| content.metadata.sender.raw_uuid().to_string()),
+                            _ => content.metadata.sender.raw_uuid().to_string(),
+                        };
+                        let att_dir = base_path
+                            .join(matrixdir::roomname::encode(&room))
+                            .join("attachments");
+                        let triples = content_to_event(&content, &phone_to_uuid, &manager, &att_dir).await;
+                        for triple in triples {
+                            info!("Event in room {}", triple.1);
                             let _ = tx.send(triple);
                         }
                     }
-                    Received::QueueEmpty => eprintln!("Queue empty, now receiving live."),
-                    Received::Contacts => eprintln!("Contacts synchronized."),
+                    Received::QueueEmpty => info!("Queue empty, now receiving live."),
+                    Received::Contacts => info!("Contacts synchronized."),
                 }
             }
         } => {}
         _ = tokio::signal::ctrl_c() => {
-            eprintln!("\nShutting down...");
+            info!("Shutting down...");
         }
     }
 
@@ -1017,9 +1134,9 @@ fn cmd_messages(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if cli.verbose {
-        tracing_subscriber::fmt::init();
-    }
+    env_logger::Builder::from_default_env()
+        .filter_level(if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info })
+        .init();
 
     // Inspect subcommands only need a reader — no lock, no presage connection.
     match &cli.command {
@@ -1054,7 +1171,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Sync => export_history(&manager, &cli.path, &mut matrixdir).await?,
-        Command::Follow => receive_live(manager, matrixdir).await?,
+        Command::Follow => receive_live(manager, matrixdir, cli.path.clone()).await?,
         _ => unreachable!(),
     }
 

@@ -46,7 +46,8 @@ impl<H: MatrixEventHandler> MatrixDirWatcher<H> {
     pub fn handle_create_file(&mut self, path: PathBuf) {
         let rel_path = path.strip_prefix(&self.root).unwrap();
         let parts: Vec<_> = rel_path.iter().collect();
-        if parts.len() == 2 {
+        // Events are at <room>/events/<ts>.jsonl (depth 3)
+        if parts.len() == 3 && parts[1] == "events" {
             if self.file_followers.contains_key(&path) {
                 eprintln!("Skipping adding file that we are already tracking: {path:?}");
             } else {
@@ -61,7 +62,8 @@ impl<H: MatrixEventHandler> MatrixDirWatcher<H> {
 
     pub fn handle_create_folder(&mut self, path: PathBuf) {
         let rel_path = path.strip_prefix(&self.root).unwrap();
-        if rel_path.iter().count() == 1 {
+        let depth = rel_path.iter().count();
+        if depth == 1 {
             // eprintln!("Got new room: {path:?}");
             let room = MatrixRoomDir::new_reader(path).unwrap();
             for file in room.message_files() {
@@ -70,9 +72,8 @@ impl<H: MatrixEventHandler> MatrixDirWatcher<H> {
                 let path = file.path.canonicalize().unwrap();
                 self.file_followers.insert(path, follower);
             }
-        } else {
-            eprintln!("Folder created but not at root of matrixdir: {path:?}");
         }
+        // depth == 2 is a new subdir (events/ or state/) inside an existing room — no action needed
     }
 
     pub fn handle_modify(&mut self, path: PathBuf) {

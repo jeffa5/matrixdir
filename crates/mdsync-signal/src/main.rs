@@ -362,7 +362,7 @@ async fn open_or_link_manager(cli: &Cli) -> Result<Manager<SqliteStore, Register
 /// Used by `--history` to skip events that are already present.
 fn load_event_ids(base: &std::path::Path, room: &str) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let room_path = base.join(matrixdir::roomname::encode(room));
+    let room_path = base.join(matrixdir::roomname::encode(room)).join("events");
     let Ok(entries) = std::fs::read_dir(&room_path) else {
         return ids;
     };
@@ -575,9 +575,8 @@ async fn write_thread(
     let mut events: Vec<(String, String, u128)> = messages
         .filter_map(|r| r.ok())
         .filter_map(|content| {
-            let (event, room, ts) = content_to_event(&content, phone_to_uuid)?;
-            let room = if room == "unknown" { thread_room.clone() } else { room };
-            Some((event, room, ts))
+            let (event, _room, ts) = content_to_event(&content, phone_to_uuid)?;
+            Some((event, thread_room.clone(), ts))
         })
         .collect();
     events.sort_unstable_by_key(|&(_, _, ts)| ts);
